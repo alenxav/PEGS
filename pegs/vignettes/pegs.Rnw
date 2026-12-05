@@ -1,0 +1,513 @@
+%\VignetteIndexEntry{PEGS: technical details and examples}
+%\VignetteEngine{utils::Sweave}
+%\VignetteKeywords{multivariate mixed model, genomic prediction, Gauss-Seidel, pseudo-expectation}
+%\VignettePackage{pegs}
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[round]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\newcommand{\bm}[1]{\boldsymbol{#1}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\pkg}[1]{\textbf{#1}}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\pkg{pegs}: Pseudo-Expectation Gauss--Seidel\\for multivariate ridge regression}
+\author{Alencar Xavier and David Habier}
+\date{Package version \Sexpr{packageDescription("pegs")$Version}}
+
+\SweaveOpts{keep.source=TRUE, prefix.string=pegs-fig, eps=FALSE, pdf=TRUE}
+
+\begin{document}
+\maketitle
+
+<<setup, echo=FALSE>>=
+options(width = 80, digits = 3, prompt = "R> ", continue = "+  ")
+@
+
+\begin{abstract}
+\pkg{pegs} fits multivariate ridge regression (multi-trait / multi-environment
+SNP-BLUP) models with the Pseudo-Expectation Gauss--Seidel (PEGS) algorithm of
+\citet{xh22}. Marker effects are updated with a randomized Gauss--Seidel solver,
+and genetic and residual (co)variances are updated in each iteration with the
+pseudo-expectation method of \citet{schaeffer86}. The package has no
+dependencies besides base R and the BLAS/LAPACK shipped with R. Missing
+phenotypes, several random effects, factor-analytic (XFA) and diagonal
+covariance structures, and bending of the genetic covariance matrix are
+supported. This vignette describes the statistical model, the algorithm as it is
+implemented in the compiled code, and worked examples.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Statistical model}
+%======================================================================
+
+Let $\bm{Y} = [\bm{y}_1, \dots, \bm{y}_K]$ be an $n \times K$ matrix of
+phenotypes for $n$ individuals and $K$ response variables (traits,
+environments, or trait--environment combinations). Entries may be missing. For
+trait $k$, only the $n_k$ observed records enter the model:
+\begin{equation}
+  \bm{y}_k = \bm{1}\mu_k + \bm{Z}_k \bm{\beta}_k + \bm{e}_k ,
+  \label{eq:model}
+\end{equation}
+where $\mu_k$ is an intercept, $\bm{Z}_k$ is the $n_k \times m$ matrix of
+marker scores (e.g.\ allele dosages 0/1/2) of the individuals observed for trait
+$k$, $\bm{\beta}_k$ is the vector of $m$ marker effects for trait $k$, and
+$\bm{e}_k$ is a vector of residuals.
+
+Marker effects of all traits are stacked as
+$\bm{B} = [\bm{\beta}_1, \dots, \bm{\beta}_K]$ ($m \times K$), and the row
+$\bm{\beta}_j = (\beta_{j1}, \dots, \beta_{jK})'$ contains the effects of marker
+$j$ in all traits. The distributional assumptions are
+\begin{align}
+  \operatorname{vec}(\bm{B}) &\sim N(\bm{0},\ \bm{\Sigma}_\beta \otimes \bm{I}_m), \\
+  \bm{e}_k &\sim N(\bm{0},\ \bm{I}_{n_k}\sigma^2_{e_k}), \qquad
+  \operatorname{Cov}(\bm{e}_k, \bm{e}_{k'}) = \bm{0} \ \text{for } k \neq k',
+\end{align}
+where $\bm{\Sigma}_\beta$ is the $K \times K$ unstructured covariance matrix of
+marker effects, with $\sigma^2_{\beta_k}$ on the diagonal and
+$\sigma_{\beta_{kk'}}$ off the diagonal. Residuals are assumed uncorrelated
+between traits, which is natural when traits are environments observed on
+different plots, and which keeps the algorithm cheap
+\citep[see the discussion in][]{xh22}.
+
+Genomic estimated breeding values (GEBV) are $\hat{\bm{G}} = \bm{X}\hat{\bm{B}}$,
+where $\bm{X}$ is the full $n \times m$ marker matrix, so GEBV are also produced
+for individuals whose phenotypes are missing for a trait. This is what makes the
+model useful for sparse testing and for predicting unobserved
+trait--environment combinations.
+
+\paragraph{Several random effects.}
+If $\bm{X}$ is a list of $R$ matrices $\bm{X}^{(1)}, \dots, \bm{X}^{(R)}$
+(e.g.\ additive and dominance codings, or markers split by chromosome), the
+model becomes
+$\bm{y}_k = \bm{1}\mu_k + \sum_{r=1}^{R} \bm{Z}^{(r)}_k \bm{\beta}^{(r)}_k + \bm{e}_k$,
+and each term has its own covariance matrix $\bm{\Sigma}^{(r)}_\beta$.
+
+%======================================================================
+\section{The PEGS algorithm}
+%======================================================================
+
+PEGS alternates between \emph{updating} (not fully solving) the marker effects
+by one sweep of randomized Gauss--Seidel, and updating the variance components
+from the current solutions. Unlike REML, which solves the mixed-model equations
+completely for every set of variance components, each PEGS iteration costs
+about as much as one Gauss--Seidel sweep. The rest of this section follows the
+order of operations in the compiled code (\code{src/pegs.cpp}).
+
+\subsection{Pre-computation}
+
+\begin{enumerate}
+\item \textbf{Missing values.} An indicator $w_{ik} = 1$ if $Y_{ik}$ is
+  observed and $0$ otherwise. Missing entries are set to zero and
+  $n_k = \sum_i w_{ik}$.
+\item \textbf{Centering.} $\hat\mu_k = n_k^{-1}\sum_i w_{ik}Y_{ik}$ and the
+  centered phenotypes are $y_{ik} = (Y_{ik} - \hat\mu_k)\,w_{ik}$.
+\item \textbf{Marker sums of squares.} For every marker $j$ and trait $k$,
+  $\bm{z}_{jk}'\bm{z}_{jk} = \sum_i w_{ik}x_{ij}^2$, computed over the observed
+  individuals only.
+\item \textbf{Trace of $\bm{Z}_k'\bm{S}_k\bm{Z}_k$.} With the intercept as
+  the only fixed effect, the absorption matrix is
+  $\bm{S}_k = \bm{I} - \bm{1}(\bm{1}'\bm{1})^{-1}\bm{1}'$, and
+  \begin{equation}
+    \tr(\bm{Z}_k'\bm{S}_k\bm{Z}_k)
+      = n_k \sum_{j=1}^{m} \left[ \frac{\bm{z}_{jk}'\bm{z}_{jk}}{n_k}
+        - \left(\frac{\bm{1}'\bm{z}_{jk}}{n_k}\right)^2 \right]
+      = n_k \sum_{j=1}^{m} s^2_{z_{jk}} ,
+  \end{equation}
+  where $s^2_{z_{jk}}$ is the variance of marker $j$ among individuals observed
+  for trait $k$. So the marker matrix never has to be centered explicitly.
+\item \textbf{Pseudo-expectation right-hand side.} With $\bm{D}_k = \bm{I}_m$
+  (the PE choice), $\tilde{\bm{\beta}}_k = \bm{Z}_k'\bm{S}_k\bm{y}_k =
+  \bm{X}'\bm{y}_k$, because $\bm{y}_k$ is already centered and zero for
+  missing records. The $m \times K$ matrix
+  $\tilde{\bm{B}} = \bm{X}'\bm{y}$ is computed once with one BLAS
+  \code{dgemm} call.
+\end{enumerate}
+
+\subsection{Starting values}
+
+\begin{align}
+  \hat\sigma^{2(0)}_{e_k} &= \tfrac{1}{2}\,\frac{\bm{y}_k'\bm{y}_k}{n_k-1}, &
+  \hat\sigma^{2(0)}_{\beta_k} &= \frac{\hat\sigma^{2(0)}_{e_k}}{\sum_j s^2_{z_{jk}}}, &
+  \hat\sigma^{(0)}_{\beta_{kk'}} &= 0 ,
+\end{align}
+which assumes a starting heritability of 0.5 for every trait, as in \citet{xh22}.
+
+\subsection{Gauss--Seidel update of marker effects}
+
+At the beginning of each iteration the marker order is permuted at random (a
+Fisher--Yates shuffle that uses R's random number generator, so results can be
+reproduced with \code{set.seed}). Randomizing the order greatly reduces the
+number of iterations needed when neighbouring markers are in linkage
+disequilibrium \citep{xh22, ma15}. When several random effects are fitted, the
+markers of all effects are shuffled together.
+
+For marker $j$, let
+$\bm{\Lambda}_j = \operatorname{Diag}\{\bm{z}_{jk}'\bm{z}_{jk}/\hat\sigma^2_{e_k}\}$
+and let $\hat{\bm{e}}_k$ be the current residuals. The $K$ effects of marker $j$
+are updated jointly by solving the $K \times K$ system
+\begin{equation}
+  \left(\bm{\Lambda}_j + \hat{\bm{\Sigma}}_\beta^{-1}\right)\hat{\bm{\beta}}_j^{(t+1)}
+  = \bm{r}_j, \qquad
+  r_{jk} = \frac{\bm{z}_{jk}'\hat{\bm{e}}_k + \bm{z}_{jk}'\bm{z}_{jk}\,\hat\beta_{jk}^{(t)}}{\hat\sigma^2_{e_k}} ,
+  \label{eq:gs}
+\end{equation}
+which is equation (2) of \citet{xh22}. The left-hand side is symmetric positive
+definite, so it is solved by an in-place Cholesky factorization (written out
+explicitly, because a LAPACK call costs more than the arithmetic for small $K$).
+The residuals are then updated right away:
+\begin{equation}
+  \hat{\bm{e}}_k \leftarrow \hat{\bm{e}}_k - \bm{z}_{jk}\left(\hat\beta^{(t+1)}_{jk} - \hat\beta^{(t)}_{jk}\right),
+  \qquad k = 1, \dots, K,
+\end{equation}
+skipping traits whose change is below $10^{-12}$. Because $\bm{z}_{jk}$ only
+contains the individuals observed for trait $k$, residuals of missing records
+are never changed and stay at zero (for traits with missing data this is done
+by multiplying $\bm{x}_j$ by the 0/1 indicator $w_{\cdot k}$). Each marker therefore costs
+$2K$ passes over a column of $\bm{X}$ plus $O(K^3)$ for the small Cholesky. The
+column passes are the dominant cost and are written with several independent
+accumulators so they vectorize well.
+
+\subsection{Residual variances}
+
+After the sweep, following equation (7) of \citet{xh22},
+\begin{equation}
+  \hat\sigma^2_{e_k} = \frac{\bm{y}_k'\hat{\bm{e}}_k}{n_k - 1} .
+\end{equation}
+
+\subsection{Genetic (co)variances by pseudo-expectation}
+
+Using the quadratic forms $\tilde{\bm{\beta}}_k'\hat{\bm{\beta}}_{k'}$, i.e.\
+the $K \times K$ matrix $\hat{\bm{B}}'\tilde{\bm{B}}$ (one \code{dgemm}), the
+pseudo-expectation estimators \citep{schaeffer86, xh22} are
+\begin{align}
+  \hat\sigma^2_{\beta_k} &= \frac{\tilde{\bm{\beta}}_k'\hat{\bm{\beta}}_k}{\tr(\bm{Z}_k'\bm{S}_k\bm{Z}_k)}, \\
+  \hat\sigma_{\beta_{kk'}} &= \frac{\tilde{\bm{\beta}}_k'\hat{\bm{\beta}}_{k'} + \tilde{\bm{\beta}}_{k'}'\hat{\bm{\beta}}_k}
+       {\tr(\bm{Z}_k'\bm{S}_k\bm{Z}_k) + \tr(\bm{Z}_{k'}'\bm{S}_{k'}\bm{Z}_{k'})} .
+\end{align}
+Unlike tilde-hat \citep{vanraden88}, these expectations do not need any element
+of the inverse of the left-hand side of the mixed-model equations.
+
+\subsection{Structured covariance matrices (argument \code{XFA})}
+
+The unstructured estimate $\hat{\bm{\Sigma}}_\beta$ can be simplified before it
+is used in the next iteration \citep{xrh24}:
+
+\begin{description}
+\item[\code{XFA = -1} (default)] Unstructured, no change.
+\item[\code{XFA = 0}] Diagonal: all genetic covariances are set to zero, so
+  the traits are fitted independently. This is equivalent to running $K$
+  univariate models in one call.
+\item[\code{XFA = q}, $0 < q < K$] Extended factor analytic. With
+  $\bm{\Delta} = \operatorname{Diag}\{\hat\sigma_{\beta_k}\}$, the genetic
+  correlation matrix $\bm{C} = \bm{\Delta}^{-1}\hat{\bm{\Sigma}}_\beta\bm{\Delta}^{-1}$
+  is decomposed as $\bm{C} = \bm{U}\bm{D}\bm{U}'$. It is rebuilt from the $q$
+  largest eigenpairs, $\tilde{\bm{C}} = \tilde{\bm{U}}\tilde{\bm{D}}\tilde{\bm{U}}'$,
+  and rescaled to $\bm{\Delta}\tilde{\bm{C}}\bm{\Delta}$. The original diagonal
+  is then restored, so the heritabilities are unchanged:
+  \begin{equation}
+    \hat{\bm{\Sigma}}_{\beta(\mathrm{XFA})} = \bm{\Delta}\tilde{\bm{U}}\tilde{\bm{D}}\tilde{\bm{U}}'\bm{\Delta} + \bm{N},
+  \end{equation}
+  where $\bm{N}$ is the diagonal matrix that recovers the diagonal of
+  $\hat{\bm{\Sigma}}_\beta$. XFA reduces the number of free parameters and can
+  be more accurate than the unstructured model when genetic correlations are
+  estimated imprecisely (low heritability, many environments, sparse testing).
+\end{description}
+
+\subsection{Non-negative correlations and bending}
+
+If \code{NNC = TRUE}, negative entries of $\hat{\bm{\Sigma}}_\beta$ are set to
+zero.
+
+The matrix is then checked for positive definiteness. Let $\lambda_{\min}$ be
+its smallest eigenvalue. If $\lambda_{\min} < $ \code{covMinEv}, the bending
+amount for that random effect is updated as
+\begin{equation}
+  \delta \leftarrow \max\left(\delta,\ |\lambda_{\min}| \cdot \text{\code{covbend}}\right),
+\end{equation}
+and $\delta$ is added to the diagonal of $\hat{\bm{\Sigma}}_\beta$
+\citep{hayes81}. The amount $\delta$ never decreases during the run. When
+$K \ge 5$, the current $\delta$ is added in every iteration (whether or not
+$\lambda_{\min}$ is below the threshold), which keeps the iterations stable for
+larger numbers of traits. The final $\delta$ is returned as \code{bend}.
+
+Finally, $\hat{\bm{\Sigma}}_\beta^{-1}$ is obtained by Cholesky (LAPACK
+\code{dpotrf}/\code{dpotri}) and used in (\ref{eq:gs}) during the next sweep.
+
+\subsection{Intercept and convergence}
+
+The intercept is updated from the mean residual of each trait,
+$\hat\mu_k \leftarrow \hat\mu_k + n_k^{-1}\sum_i \hat{e}_{ik}$, and the
+residuals are re-centered. Residuals of missing records are set back to zero.
+Convergence is measured as
+\begin{equation}
+  \text{\code{cnv}} = \log_{10} \sum_{r}\sum_{j,k}
+  \left(\hat\beta^{(t+1)}_{jk} - \hat\beta^{(t)}_{jk}\right)^2 ,
+\end{equation}
+summed over all random effects $r$. The algorithm stops when
+$\text{\code{cnv}} < $ \code{logtol} (default $-4$) or after \code{maxit}
+iterations. Progress is printed every 100 iterations, and a long run can be
+interrupted from R.
+
+\subsection{Output}
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Element & Content \\
+\midrule
+\code{mu}    & intercepts $\hat\mu_k$ \\
+\code{b}     & marker effects $\hat{\bm{B}}$ ($m \times K$; a list if several random effects) \\
+\code{hat}   & fitted values $\hat\mu_k + \sum_r \bm{X}^{(r)}\hat{\bm{\beta}}^{(r)}_k$ for all $n$ individuals \\
+\code{h2}    & $\hat h^2_k = 1 - \hat\sigma^2_{e_k} / \hat\sigma^2_{y_k}$ \\
+\code{GC}    & genetic correlation matrix derived from $\hat{\bm{\Sigma}}_\beta$ \\
+\code{bend}  & bending amount $\delta$ added to the diagonal \\
+\code{numit} & number of iterations \\
+\code{cnv}   & final convergence value \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Heritability is computed from the phenotypic and residual variances. With
+several random effects it is the proportion of variance explained by all of
+them together.
+
+\subsection{Computational cost}
+
+Memory is $O(nm)$ for the marker matrices (which are not copied) plus $O(nK + mK)$
+for residuals, phenotypes, and effects. Time per iteration is
+$O(nmK + mK^3)$. The first term dominates for moderate $K$, so runtime grows
+roughly linearly with the number of markers, individuals, and traits until $K$
+is in the hundreds.
+
+%======================================================================
+\section{Examples}
+%======================================================================
+
+The package ships a simulated dataset with $n = 500$ individuals, $m = 2000$
+SNPs coded 0/1/2, and $K = 10$ traits. \code{simu} holds the true heritabilities
+(\code{h2}), genetic correlations (\code{GC}), and breeding values (\code{tbv}).
+
+<<data>>=
+library(pegs)
+data(test)
+dim(Y); dim(X)
+X[1:5, 1:8]
+round(simu$h2, 2)
+@
+
+\subsection{Fitting the multivariate model}
+
+<<fit>>=
+set.seed(123)
+fit <- pegs(Y, X)
+fit$numit
+fit$cnv
+@
+
+Estimated versus true heritabilities, and the accuracy of GEBV (correlation
+with true breeding values) for each trait:
+
+<<h2acc>>=
+cbind(true = simu$h2, estimated = fit$h2)
+acc_mv <- diag(cor(fit$hat, simu$tbv))
+round(acc_mv, 3)
+mean(acc_mv)
+@
+
+Estimated versus true genetic correlations:
+
+<<gcplot, fig=TRUE, width=5, height=5, include=FALSE>>=
+lt <- lower.tri(simu$GC)
+plot(simu$GC[lt], fit$GC[lt], pch = 20,
+     xlim = c(-1, 1), ylim = c(-1, 1),
+     xlab = "True genetic correlation",
+     ylab = "Estimated genetic correlation")
+abline(0, 1, lty = 2)
+@
+<<gccor>>=
+cor(simu$GC[lt], fit$GC[lt])
+@
+
+\begin{center}
+\includegraphics[width=0.5\textwidth]{pegs-fig-gcplot}
+\end{center}
+
+\subsection{Multivariate versus univariate}
+
+\code{XFA = 0} forces a diagonal $\bm{\Sigma}_\beta$, so the traits are fitted
+independently while every other setting stays the same:
+
+<<uv>>=
+set.seed(123)
+fit_uv <- pegs(Y, X, XFA = 0)
+acc_uv <- diag(cor(fit_uv$hat, simu$tbv))
+round(rbind(univariate = acc_uv, multivariate = acc_mv), 3)
+@
+
+With complete data the gain from the multivariate model is modest. It is larger
+when phenotypes are missing, because information then flows from correlated
+traits that were observed.
+
+\subsection{Sparse testing: predicting missing phenotypes}
+
+Missing phenotypes are coded as \code{NA}. Here 70\% of the records are masked
+at random, and the GEBV of the masked individual--trait combinations are
+compared with the true breeding values:
+
+<<sparse>>=
+set.seed(1)
+Ymiss <- Y
+mask <- matrix(runif(length(Y)) < 0.7, nrow(Y), ncol(Y))
+Ymiss[mask] <- NA
+colSums(!is.na(Ymiss))
+
+pred_acc <- function(fit) {
+  sapply(seq_len(ncol(Y)), function(k)
+    cor(fit$hat[mask[, k], k], simu$tbv[mask[, k], k]))
+}
+set.seed(2); fs_mv  <- pegs(Ymiss, X)
+set.seed(2); fs_uv  <- pegs(Ymiss, X, XFA = 0)
+set.seed(2); fs_xfa <- pegs(Ymiss, X, XFA = 3)
+round(rbind(UV = pred_acc(fs_uv), MV = pred_acc(fs_mv),
+            XFA3 = pred_acc(fs_xfa)), 3)
+round(c(UV = mean(pred_acc(fs_uv)), MV = mean(pred_acc(fs_mv)),
+        XFA3 = mean(pred_acc(fs_xfa))), 3)
+@
+
+\subsection{Factor-analytic covariance}
+
+With \code{XFA = q}, the genetic correlation matrix is rebuilt from $q$
+eigenpairs. Its rank is at most $q$ before the diagonal is restored:
+
+<<xfa>>=
+set.seed(123)
+fit_xfa2 <- pegs(Y, X, XFA = 2)
+round(eigen(fit$GC, only.values = TRUE)$values, 3)
+round(eigen(fit_xfa2$GC, only.values = TRUE)$values, 3)
+mean(diag(cor(fit_xfa2$hat, simu$tbv)))
+@
+
+\subsection{Several random effects}
+
+A list of marker matrices fits one random effect per matrix, each with its own
+covariance matrix. For illustration, the markers are split into two halves
+(think of two groups of chromosomes):
+
+<<multi>>=
+Xlist <- list(G1 = X[, 1:1000], G2 = X[, 1001:2000])
+set.seed(123)
+fit2 <- pegs(Y, Xlist)
+names(fit2$b)
+sapply(fit2$b, dim)
+fit2$bend
+round(fit2$GC$G1[1:4, 1:4], 2)
+mean(diag(cor(fit2$hat, simu$tbv)))
+@
+
+The GEBV of one component are obtained from its marker effects, e.g.\
+\code{Xlist\$G1 \%*\% fit2\$b\$G1}.
+
+\subsection{Predicting new individuals}
+
+Marker effects apply to any genotyped individual. Here the model is trained on
+the first 400 individuals and used to predict the remaining 100:
+
+<<newind>>=
+train <- 1:400; test <- 401:500
+set.seed(123)
+fit_tr <- pegs(Y[train, ], X[train, ])
+gebv_test <- X[test, ] %*% fit_tr$b
+gebv_test <- sweep(gebv_test, 2, fit_tr$mu, "+")
+round(mean(diag(cor(gebv_test, simu$tbv[test, ]))), 3)
+@
+
+\subsection{Single trait}
+
+A vector or single-column matrix fits a univariate ridge regression:
+
+<<single>>=
+set.seed(123)
+fit1 <- pegs(Y[, 1], X)
+fit1$h2
+cor(fit1$hat, simu$tbv[, 1])
+@
+
+%======================================================================
+\section{Practical notes}
+%======================================================================
+
+\begin{itemize}
+\item \textbf{Reproducibility.} The randomized marker order uses R's random
+  number generator. Call \code{set.seed()} before \code{pegs()} for
+  reproducible results.
+\item \textbf{Convergence.} The default \code{logtol = -4} is suitable for
+  prediction. Use a lower value (e.g.\ $-8$) and a larger \code{maxit} for more
+  precise variance components.
+\item \textbf{Many traits.} For $K$ in the hundreds, consider \code{XFA}
+  or \code{NNC = TRUE} to stabilize $\hat{\bm{\Sigma}}_\beta$, and check
+  \code{bend}: a large value means the unstructured covariance was poorly
+  conditioned.
+\item \textbf{More markers than individuals.} When $m \gg n$, the model can be
+  reparameterized with principal components of $\bm{X}$ (e.g.\
+  $\bm{Q} = \bm{U}\bm{D}$ from \code{svd(X)}) to reduce the number of effects
+  from $m$ to $n$, and marker effects recovered as $\bm{V}\hat{\bm{\alpha}}$
+  \citep{xrh24}.
+\item \textbf{Precision.} All computations are in double precision. A variant
+  that stores $\bm{X}$ in single precision was benchmarked and was not faster,
+  because converting each value back to double costs more than the memory
+  bandwidth it saves. Residuals must stay in double precision for
+  Gauss--Seidel to converge accurately.
+\end{itemize}
+
+\begin{thebibliography}{9}
+
+\bibitem[Hayes and Hill(1981)]{hayes81}
+Hayes, J.F. and Hill, W.G. (1981).
+Modification of estimates of parameters in the construction of genetic
+selection indices (`bending').
+\emph{Biometrics}, 37, 483--493.
+
+\bibitem[Legarra and Misztal(2008)]{legarra08}
+Legarra, A. and Misztal, I. (2008).
+Computing strategies in genome-wide selection.
+\emph{Journal of Dairy Science}, 91, 360--366.
+
+\bibitem[Ma et~al.(2015)]{ma15}
+Ma, A., Needell, D. and Ramdas, A. (2015).
+Convergence properties of the randomized extended Gauss--Seidel and Kaczmarz
+methods.
+\emph{SIAM Journal on Matrix Analysis and Applications}, 36, 1590--1604.
+
+\bibitem[Schaeffer(1986)]{schaeffer86}
+Schaeffer, L.R. (1986).
+Pseudo expectation approach to variance component estimation.
+\emph{Journal of Dairy Science}, 69, 2884--2889.
+
+\bibitem[VanRaden and Jung(1988)]{vanraden88}
+VanRaden, P.M. and Jung, Y.C. (1988).
+A general purpose approximation to restricted maximum likelihood: the
+tilde-hat approach.
+\emph{Journal of Dairy Science}, 71, 187--194.
+
+\bibitem[Xavier and Habier(2022)]{xh22}
+Xavier, A. and Habier, D. (2022).
+A new approach fits multivariate genomic prediction models efficiently.
+\emph{Genetics Selection Evolution}, 54, 45.
+\href{https://doi.org/10.1186/s12711-022-00730-w}{doi:10.1186/s12711-022-00730-w}.
+
+\bibitem[Xavier et~al.(2025)]{xrh24}
+Xavier, A., Runcie, D. and Habier, D. (2025).
+Megavariate methods capture complex genotype-by-environment interactions.
+\emph{Genetics}, 229(4), iyae179.
+\href{https://doi.org/10.1093/genetics/iyae179}{doi:10.1093/genetics/iyae179}.
+
+\end{thebibliography}
+
+\end{document}

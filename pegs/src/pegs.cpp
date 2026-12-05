@@ -91,6 +91,12 @@ static inline void axpy_neg(double a, const double* __restrict x, double* __rest
   for (int i = 0; i < n; ++i) y[i] -= a * x[i];
 }
 
+// y -= a * (x .* w)   (w is the 0/1 observed-record mask of the trait)
+static inline void axpy_neg_masked(double a, const double* __restrict x,
+                                   const double* __restrict w, double* __restrict y, int n) {
+  for (int i = 0; i < n; ++i) y[i] -= a * x[i] * w[i];
+}
+
 extern "C" {
 
   SEXP PEGS_lapack(SEXP Y_R, SEXP X_list_R, SEXP maxit_R, SEXP logtol_R,
@@ -160,6 +166,8 @@ extern "C" {
     for (int j = 0; j < k; ++j) {
       for (int i = 0; i < n0; ++i) n[j] += Z[idx(i, j, n0)];
     }
+    std::vector<bool> has_missing(k);
+    for (int j = 0; j < k; ++j) has_missing[j] = (n[j] < n0);
 
     std::vector<double> iN_orig(k);
     for (int i = 0; i < k; ++i) iN_orig[i] = (n[i] > 0) ? 1.0 / n[i] : 0.0;
@@ -303,10 +311,16 @@ extern "C" {
           else delta[t] = 0.0;
         }
 
-        // e -= x_j * delta'
+        // e_k -= z_jk * delta_k, only for records observed in trait k
+        // (residuals of missing records must stay zero; Xavier & Habier 2022, eq. 41)
         if (any_change) {
-          for (int t = 0; t < k; ++t)
-            if (delta[t] != 0.0) axpy_neg(delta[t], xj, &e[(size_t)t * n0], n0);
+          for (int t = 0; t < k; ++t) {
+            if (delta[t] == 0.0) continue;
+            if (has_missing[t])
+              axpy_neg_masked(delta[t], xj, &Z[(size_t)t * n0], &e[(size_t)t * n0], n0);
+            else
+              axpy_neg(delta[t], xj, &e[(size_t)t * n0], n0);
+          }
         }
       }
 
