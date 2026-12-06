@@ -8,7 +8,7 @@ pegs <- function(Y, X, maxit = 100, logtol = -4.0, NNC = FALSE,
   # Store Y column names for later use in output
   trait_names <- colnames(Y)
   if (is.null(trait_names)) {
-    trait_names <- paste0("Trait", seq_len(ncol(Y)))
+    trait_names <- paste("Trait", seq_len(ncol(Y)), sep = "")
     colnames(Y) <- trait_names
   }
   
@@ -28,7 +28,7 @@ pegs <- function(Y, X, maxit = 100, logtol = -4.0, NNC = FALSE,
   # Get names for the output lists. Create default names if missing.
   effect_names <- names(X)
   if (is.null(effect_names) || any(effect_names == "")) {
-    effect_names <- paste0("Effect", seq_along(X))
+    effect_names <- paste("Effect", seq_along(X), sep = "")
     names(X) <- effect_names
   }
   
@@ -67,7 +67,7 @@ pegs <- function(Y, X, maxit = 100, logtol = -4.0, NNC = FALSE,
     # Get column names for the current X matrix
     marker_names <- colnames(X[[effect]])
     if (is.null(marker_names)) {
-      marker_names <- paste0("M", seq_len(ncol(X[[effect]])))
+      marker_names <- paste("M", seq_len(ncol(X[[effect]])), sep = "")
     }
     
     # Set dimnames for the coefficient matrix b[[i]]

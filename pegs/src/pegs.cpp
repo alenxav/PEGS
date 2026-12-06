@@ -1,7 +1,6 @@
 // C++ standard library headers
 #include <vector>
 #include <cmath>
-#include <numeric>
 #include <algorithm>
 
 // All R headers must be included within an extern "C" block
@@ -136,8 +135,16 @@ extern "C" {
       }
       X_ptr_list[i] = REAL(X_i_R);
       p_vec[i] = ncols(X_i_R);
+      if (p_vec[i] < 1) {
+        error("Matrix %d in X list has no columns.", i + 1);
+      }
       p_total += p_vec[i];
       p_cumsum[i+1] = p_total;
+    }
+
+    // All work buffers below are indexed as &v[0], which requires non-empty vectors.
+    if (n0 < 1 || k < 1 || n_effects < 1) {
+      error("Y must have at least one row and one column, and X at least one matrix.");
     }
 
     // Map global marker index -> (effect, local index) once, instead of a
@@ -188,10 +195,10 @@ extern "C" {
     // --- 3. Pre-computation for Loop ---
     // XX is stored marker-major (k x p_i): XX[t + J*k], so all traits of a
     // marker are contiguous in the inner loop.
-    std::vector<std::vector<double>> XX_list(n_effects);
+    std::vector<std::vector<double> > XX_list(n_effects);
     std::vector<double> MSx_list(n_effects * k, 0.0);
     std::vector<double> TrXSX_list(n_effects * k, 0.0);
-    std::vector<std::vector<double>> tilde_list(n_effects);
+    std::vector<std::vector<double> > tilde_list(n_effects);
 
     for (int i_effect = 0; i_effect < n_effects; ++i_effect) {
       const int p_i = p_vec[i_effect];
@@ -221,7 +228,7 @@ extern "C" {
 
       char transa = 'T', transb = 'N';
       double alpha = 1.0, beta = 0.0;
-      F77_CALL(dgemm)(&transa, &transb, &p_i, &k, &n0, &alpha, X_ptr_i, &n0, y.data(), &n0, &beta, tilde_list[i_effect].data(), &p_i FCONE FCONE);
+      F77_CALL(dgemm)(&transa, &transb, &p_i, &k, &n0, &alpha, X_ptr_i, &n0, &y[0], &n0, &beta, &tilde_list[i_effect][0], &p_i FCONE FCONE);
     }
 
     std::vector<double> iN(k);
@@ -234,13 +241,13 @@ extern "C" {
     }
 
     std::vector<double> ve = vy;
-    for (double &val : ve) val *= 0.5;
+    for (int i = 0; i < k; ++i) ve[i] *= 0.5;
 
     std::vector<double> iVe(k);
     for (int i = 0; i < k; ++i) iVe[i] = (ve[i] > 0) ? 1.0 / ve[i] : 0.0;
 
-    std::vector<std::vector<double>> vb_list(n_effects, std::vector<double>(k * k, 0.0));
-    std::vector<std::vector<double>> iG_list(n_effects, std::vector<double>(k * k, 0.0));
+    std::vector<std::vector<double> > vb_list(n_effects, std::vector<double>(k * k, 0.0));
+    std::vector<std::vector<double> > iG_list(n_effects, std::vector<double>(k * k, 0.0));
 
     for (int i_effect = 0; i_effect < n_effects; ++i_effect) {
       for (int i = 0; i < k; ++i) {
@@ -255,15 +262,15 @@ extern "C" {
 
     // --- 4. Initialize Iteration Variables ---
     // b is stored marker-major (k x p_i): b[t + J*k]
-    std::vector<std::vector<double>> b_list(n_effects);
+    std::vector<std::vector<double> > b_list(n_effects);
     for(int i=0; i<n_effects; ++i) b_list[i].assign(p_vec[i] * k, 0.0);
-    std::vector<std::vector<double>> beta0_list = b_list;
+    std::vector<std::vector<double> > beta0_list = b_list;
 
     // Residuals, column-major n0 x k
     std::vector<double> e = y;
 
     std::vector<int> RGSvec(p_total);
-    std::iota(RGSvec.begin(), RGSvec.end(), 0);
+    for (int i = 0; i < p_total; ++i) RGSvec[i] = i;
 
     std::vector<double> inflate_list(n_effects, 0.0);
     double cnv = 10.0;
@@ -288,7 +295,7 @@ extern "C" {
         const double* xxj = &XX_list[effect_idx][(size_t)local_J * k];
 
         // RHS = e' x_j
-        double* rhs = RHS.data();
+        double* rhs = &RHS[0];
         for (int t = 0; t < k; ++t) rhs[t] = dot4(xj, &e[(size_t)t * n0], n0);
 
         std::copy(iG_list[effect_idx].begin(), iG_list[effect_idx].end(), LHS.begin());
@@ -298,7 +305,7 @@ extern "C" {
           rhs[t] = (rhs[t] + xxj[t] * b0[t]) * iVe[t];
         }
 
-        if (!small_chol_solve(LHS.data(), rhs, k)) {
+        if (!small_chol_solve(&LHS[0], rhs, k)) {
           warning("Cholesky factorization failed for effect %d, marker %d. Skipping update.", effect_idx + 1, local_J + 1);
           continue;
         }
@@ -332,15 +339,15 @@ extern "C" {
       for (int i_effect = 0; i_effect < n_effects; ++i_effect) {
         const int p_i = p_vec[i_effect];
         // Transpose b (k x p_i) into column-major p_i x k for the gemm
-        const double* bsrc = b_list[i_effect].data();
+        const double* bsrc = &b_list[i_effect][0];
         for (int J = 0; J < p_i; ++J)
           for (int t = 0; t < k; ++t) bk[J + (size_t)t * p_i] = bsrc[t + (size_t)J * k];
         char transa = 'T', transb = 'N';
         double alpha = 1.0, beta = 0.0;
         F77_CALL(dgemm)(&transa, &transb, &k, &k, &p_i, &alpha,
-                 bk.data(), &p_i,
-                 tilde_list[i_effect].data(), &p_i,
-                 &beta, TildeHat.data(), &k FCONE FCONE);
+                 &bk[0], &p_i,
+                 &tilde_list[i_effect][0], &p_i,
+                 &beta, &TildeHat[0], &k FCONE FCONE);
 
         for (int c = 0; c < k; ++c) {
           for (int r = c; r < k; ++r) {
@@ -383,7 +390,7 @@ extern "C" {
           char jobz_eig = 'V', uplo_eig = 'U'; int info_eig;
           int lwork = std::max(1, 3 * k - 1);
           std::vector<double> work(lwork), eigvals(k);
-          F77_CALL(dsyev)(&jobz_eig, &uplo_eig, &k, GC.data(), &k, eigvals.data(), work.data(), &lwork, &info_eig FCONE FCONE);
+          F77_CALL(dsyev)(&jobz_eig, &uplo_eig, &k, &GC[0], &k, &eigvals[0], &work[0], &lwork, &info_eig FCONE FCONE);
 
           // Temp = V_reduced * D_reduced_diag (last XFA eigenvectors)
           std::vector<double> Temp(k * XFA);
@@ -396,7 +403,7 @@ extern "C" {
           }
           // GC = Temp * V_reduced'
           char transa_gemm = 'N', transb_gemm = 'T';
-          F77_CALL(dgemm)(&transa_gemm, &transb_gemm, &k, &k, &XFA, &alpha_gemm, Temp.data(), &k, &GC[idx(0, k - XFA, k)], &k, &beta_gemm, vb_list[i_effect].data(), &k FCONE FCONE);
+          F77_CALL(dgemm)(&transa_gemm, &transb_gemm, &k, &k, &XFA, &alpha_gemm, &Temp[0], &k, &GC[idx(0, k - XFA, k)], &k, &beta_gemm, &vb_list[i_effect][0], &k FCONE FCONE);
 
           // Rescale back to covariance matrix
           for (int c = 0; c < k; ++c) {
@@ -411,14 +418,15 @@ extern "C" {
 
         // Bending: Ensure positive semi-definiteness
         if (NonNegativeCorr) {
-          for (double &val : vb_list[i_effect]) if (val < 0.0) val = 0.0;
+          for (int i = 0; i < k * k; ++i)
+            if (vb_list[i_effect][i] < 0.0) vb_list[i_effect][i] = 0.0;
         }
 
         std::vector<double> vb_copy_eig = vb_list[i_effect];
         std::vector<double> eigvals(k);
         char jobz = 'N', uplo_eig = 'U'; int info_eig;
         int lwork = std::max(1, 3 * k - 1); std::vector<double> work(lwork);
-        F77_CALL(dsyev)(&jobz, &uplo_eig, &k, vb_copy_eig.data(), &k, eigvals.data(), work.data(), &lwork, &info_eig FCONE FCONE);
+        F77_CALL(dsyev)(&jobz, &uplo_eig, &k, &vb_copy_eig[0], &k, &eigvals[0], &work[0], &lwork, &info_eig FCONE FCONE);
 
         double MinDVb = eigvals[0];
         for (int i = 1; i < k; ++i) if (eigvals[i] < MinDVb) MinDVb = eigvals[i];
@@ -435,9 +443,9 @@ extern "C" {
         // Invert vb to get iG
         std::vector<double> vb_copy_inv = vb_list[i_effect];
         char uplo_inv = 'U'; int info_inv;
-        F77_CALL(dpotrf)(&uplo_inv, &k, vb_copy_inv.data(), &k, &info_inv FCONE);
+        F77_CALL(dpotrf)(&uplo_inv, &k, &vb_copy_inv[0], &k, &info_inv FCONE);
         if (info_inv == 0) {
-          F77_CALL(dpotri)(&uplo_inv, &k, vb_copy_inv.data(), &k, &info_inv FCONE);
+          F77_CALL(dpotri)(&uplo_inv, &k, &vb_copy_inv[0], &k, &info_inv FCONE);
           if (info_inv == 0) {
             for (int c = 0; c < k; ++c)
               for (int r = c + 1; r < k; ++r)
@@ -488,14 +496,14 @@ extern "C" {
       double alpha = 1.0;
       F77_CALL(dgemm)(&transa_final, &transb_final, &n0, &k, &p_vec[i_effect],
                &alpha, X_ptr_list[i_effect], &n0,
-               b_list[i_effect].data(), &k,
-               &beta, hat.data(), &n0 FCONE FCONE);
+               &b_list[i_effect][0], &k,
+               &beta, &hat[0], &n0 FCONE FCONE);
     }
     for (int j = 0; j < k; ++j)
       for (int i = 0; i < n0; ++i)
         hat[idx(i, j, n0)] += mu[j];
 
-    std::vector<std::vector<double>> GC_list(n_effects, std::vector<double>(k*k, 0.0));
+    std::vector<std::vector<double> > GC_list(n_effects, std::vector<double>(k*k, 0.0));
     for (int i_effect = 0; i_effect < n_effects; ++i_effect) {
       for (int c = 0; c < k; ++c) {
         for (int r = c; r < k; ++r) {
