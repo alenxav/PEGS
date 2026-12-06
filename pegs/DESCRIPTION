@@ -11,8 +11,8 @@ Description: A lightweight, dependency-free, and simplified implementation of th
     <doi:10.1186/s12711-022-00730-w> and Xavier et al. (2025) 
     <doi:10.1093/genetics/iyae179>, providing heritability estimates, genetic 
     correlations, breeding values, and regression coefficient estimates for
-    prediction. It also implements MegaSEM (Xavier et al., 2025), which models
-    many response variables through latent spaces of univariate genomic
+    prediction. It also implements mega structural equation modeling (Xavier et al., 2025), 
+    which models many response variables through latent spaces of univariate genomic
     estimated breeding values. This package provides an alternative to the 'bWGR' package by 
     Xavier et al. (2019) <doi:10.1093/bioinformatics/btz794> by using 'LAPACK'
     for its algebraic operations.
@@ -21,6 +21,4 @@ Depends: R (>= 2.15)
 Imports: stats
 NeedsCompilation: yes
 Repository: CRAN
-Packaged: 2026-12-05
-Author: Alencar Xavier [aut, cre],
-  David Habier [aut]
+Author: Alencar Xavier [aut, cre], David Habier [aut]
