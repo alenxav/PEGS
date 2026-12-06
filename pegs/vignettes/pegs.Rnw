@@ -37,8 +37,9 @@ pseudo-expectation method of \citet{schaeffer86}. The package has no
 dependencies besides base R and the BLAS/LAPACK shipped with R. Missing
 phenotypes, several random effects, factor-analytic (XFA) and diagonal
 covariance structures, and bending of the genetic covariance matrix are
-supported. This vignette describes the statistical model, the algorithm as it is
-implemented in the compiled code, and worked examples.
+supported. For many response variables, the MegaSEM model of \citet{xrh24} is
+also available. This vignette describes the statistical model, the algorithm as
+it is implemented in the compiled code, and worked examples.
 \end{abstract}
 
 \tableofcontents
@@ -440,6 +441,172 @@ cor(fit1$hat, simu$tbv[, 1])
 @
 
 %======================================================================
+\section{MegaSEM}
+%======================================================================
+
+\subsection{Motivation}
+
+The cost of the unstructured model grows quickly with $K$: every marker update
+solves a $K \times K$ system, $\hat{\bm{\Sigma}}_\beta$ has $K(K+1)/2$ parameters
+to estimate, and it must be inverted (and often bent) in every iteration. For
+hundreds or thousands of traits or environments, this becomes both slow and
+imprecise \citep{xrh24}.
+
+MegaSEM \citep{xrh24} is a parameterization between structural equation models,
+which regress each trait on the phenotypes of the other traits, and MegaLMM,
+which represents the phenotypes through a few latent factors. In MegaSEM, the
+latent factors are principal components of the \emph{univariate GEBVs} of all
+traits. Since they are computed once, no genetic covariance matrix is
+estimated, every model is univariate, and the runtime grows linearly with $K$.
+
+\subsection{Algorithm}
+
+\code{megasem()} runs the following steps.
+
+\begin{enumerate}
+\item \textbf{Standardization.} Each column of $\bm{Y}$ is centered and
+  scaled to unit variance (ignoring missing values). This puts all traits on
+  the same scale, so that no trait dominates the decomposition in step 3
+  because of its units.
+
+\item \textbf{Univariate GEBVs.} Each standardized trait is fitted with a
+  univariate PEGS model on $\bm{X}$,
+  \begin{equation}
+    \tilde{\bm{y}}_k = \bm{1}\mu_{0k} + \bm{X}\bm{b}_{0(k)} + \bm{e}_k ,
+  \end{equation}
+  giving the matrix of univariate marker effects
+  $\bm{B}_0 = [\bm{b}_{0(1)}, \dots, \bm{b}_{0(K)}]$ and the matrix of fitted
+  values $\bm{H}_0 = \bm{1}\bm{\mu}_0' + \bm{X}\bm{B}_0$. Fitted values exist for
+  every individual, even those with missing phenotypes, so $\bm{H}_0$ is
+  complete. This is what lets MegaSEM handle sparse testing.
+
+\item \textbf{Latent spaces.} $\bm{H}_0$ is decomposed by singular value
+  decomposition (equation 15 of \citet{xrh24}),
+  \begin{equation}
+    \bm{H}_0 = \bm{U}_0\bm{D}_0\bm{V}_0' ,
+  \end{equation}
+  and the first $q$ principal components $\bm{F}_0 = \bm{U}_0\bm{D}_0$ are kept,
+  where $q$ is set by \code{NumPCs}. Components with singular values at or below
+  \code{covMinEv} are dropped. This happens, for example, when some traits are
+  collinear, and avoids fitting near-degenerate predictors in the next step.
+
+\item \textbf{Second stage.} Each trait, now on its original scale, is
+  refitted with a univariate PEGS model on the latent spaces (equation 19 of
+  \citet{xrh24}):
+  \begin{equation}
+    \bm{y}_k = \bm{1}\mu_k + \bm{F}_0\bm{\alpha}_k + \bm{e}_k .
+  \end{equation}
+  The $q$ columns of $\bm{F}_0$ are linear combinations of the GEBVs of
+  \emph{all} traits, so genetic information from correlated traits enters each
+  univariate fit through the latent spaces. Because only $q$ effects are
+  estimated per trait, this stage is very fast.
+
+\item \textbf{Back to marker effects.} Since $\bm{F}_0 = \bm{H}_0\bm{V}_0$
+  (equation 18 of \citet{xrh24}), the marker part of the prediction is
+  $\bm{X}\bm{B}_0\bm{V}_0\hat{\bm{A}}$, and the marker effects are
+  \begin{equation}
+    \hat{\bm{B}} = \bm{B}_0\bm{V}_0\hat{\bm{A}}, \qquad
+    \hat{\bm{A}} = [\hat{\bm{\alpha}}_1, \dots, \hat{\bm{\alpha}}_K] .
+  \end{equation}
+  So each trait's marker effects are a linear combination of the univariate
+  marker effects of all traits.
+\end{enumerate}
+
+\paragraph{Choosing the number of latent spaces.}
+\code{NumPCs = -1} (default) uses $\lceil\sqrt{K}\rceil$ latent spaces, \code{0}
+uses all $K$ (the full-rank MegaSEM, which needs no trait-specific term
+$\bm{Z}_k\bm{\delta}_k$), and a positive value uses that many, with a minimum of
+two. Few latent spaces shrink all traits strongly towards their shared signal.
+Many latent spaces let each trait keep more of its own signal, at the cost of
+more parameters.
+
+\paragraph{Output.}
+\code{h2} is the proportion of phenotypic variance explained by the latent
+spaces in the second stage. With a single marker matrix, \code{GC} is the
+correlation among the first-stage univariate GEBVs. With a list of marker
+matrices, it is the correlation among the columns of each element of \code{b}.
+No genetic covariance is bent, so \code{bend}, \code{numit} and \code{cnv} are
+not returned. With $K \le 3$, MegaSEM offers no advantage and
+\code{megasem()} returns \code{pegs(Y, X)} instead.
+
+\paragraph{Computational cost.}
+The two stages run $2K$ univariate models: $K$ on the $m$ markers and $K$ on
+the $q$ latent spaces. The cost is about $K$ times that of a univariate model on
+$\bm{X}$, plus an SVD of an $n \times K$ matrix. Unlike \code{pegs()}, there is
+no $O(mK^3)$ term per iteration.
+
+\subsection{Example with the test data}
+
+<<megasem>>=
+set.seed(123)
+fit_sem <- megasem(Y, X)
+names(fit_sem)
+round(fit_sem$h2, 3)
+acc_sem <- diag(cor(fit_sem$hat, simu$tbv))
+round(rbind(univariate = acc_uv, MegaSEM = acc_sem,
+            multivariate = acc_mv), 3)
+@
+
+Accuracy with different numbers of latent spaces:
+
+<<megasem_pcs>>=
+acc_pcs <- sapply(c(2, 4, 6, 10), function(q) {
+  set.seed(123)
+  f <- megasem(Y, X, NumPCs = q)
+  mean(diag(cor(f$hat, simu$tbv)))
+})
+names(acc_pcs) <- c(2, 4, 6, 10)
+round(acc_pcs, 3)
+@
+
+The marker effects reproduce the genetic part of the predictions. The
+correlation between $\bm{X}\hat{\bm{B}}$ and the fitted values is 1 for every
+trait:
+
+<<megasem_b>>=
+round(range(diag(cor(X %*% fit_sem$b, fit_sem$hat))), 6)
+@
+
+With $K = 10$, \code{pegs()} is fast and more accurate here. MegaSEM is designed
+for many traits.
+
+\subsection{Example with many environments}
+
+Fifty environments are simulated on the same genotypes, with genetic
+correlations driven by three latent factors, heritability 0.5, and half of the
+phenotypes missing. This is a sparse-testing setting where each individual is
+observed in only about 25 environments:
+
+<<sim50>>=
+set.seed(10)
+K <- 50
+L <- matrix(rnorm(K * 3), K, 3)
+Gcor <- cov2cor(tcrossprod(L) + diag(0.3, K))
+G50 <- scale(X %*% matrix(rnorm(ncol(X) * K), ncol(X)) %*% chol(Gcor))
+Y50 <- G50 + matrix(rnorm(nrow(X) * K), nrow(X))
+Y50[matrix(runif(length(Y50)) < 0.5, nrow(Y50))] <- NA
+@
+
+<<fit50>>=
+set.seed(1)
+t_uv  <- system.time(f50_uv  <- pegs(Y50, X, XFA = 0))[3]
+set.seed(1)
+t_mv  <- system.time(f50_mv  <- pegs(Y50, X))[3]
+set.seed(1)
+t_sem <- system.time(f50_sem <- megasem(Y50, X))[3]
+acc50 <- function(f) mean(diag(cor(f$hat, G50)))
+round(rbind(seconds  = c(UV = t_uv, MV = t_mv, MegaSEM = t_sem),
+            accuracy = c(acc50(f50_uv), acc50(f50_mv), acc50(f50_sem))), 2)
+@
+
+MegaSEM recovers about half of the multivariate gain over the univariate model
+and is the fastest of the three. Here the full unstructured model is still
+feasible and the most accurate. The gap in runtime widens as $K$ grows: \citet{xrh24}
+fitted 2,000 traits with 2,000 individuals in under 3 minutes with MegaSEM,
+whereas the unstructured model took over 90 minutes and lost accuracy because
+of bending.
+
+%======================================================================
 \section{Practical notes}
 %======================================================================
 
@@ -453,7 +620,7 @@ cor(fit1$hat, simu$tbv[, 1])
 \item \textbf{Many traits.} For $K$ in the hundreds, consider \code{XFA}
   or \code{NNC = TRUE} to stabilize $\hat{\bm{\Sigma}}_\beta$, and check
   \code{bend}: a large value means the unstructured covariance was poorly
-  conditioned.
+  conditioned. For hundreds to thousands of traits, use \code{megasem()}.
 \item \textbf{More markers than individuals.} When $m \gg n$, the model can be
   reparameterized with principal components of $\bm{X}$ (e.g.\
   $\bm{Q} = \bm{U}\bm{D}$ from \code{svd(X)}) to reduce the number of effects

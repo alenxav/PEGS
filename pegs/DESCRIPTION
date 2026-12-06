@@ -1,7 +1,7 @@
 Package: pegs
 Type: Package
 Title: Pseudo-Expectation Gauss-Seidel
-Version: 0.3
+Version: 0.3.1
 Date: 2026-12-05
 Maintainer: Alencar Xavier <alenxav@gmail.com>
 Authors@R: c(person("Alencar", "Xavier", role=c("aut", "cre"), email = "alenxav@gmail.com"), person("David", "Habier", role=c("aut")))
@@ -10,12 +10,15 @@ Description: A lightweight, dependency-free, and simplified implementation of th
     ridge regression model for genomic prediction Xavier and Habier (2022) 
     <doi:10.1186/s12711-022-00730-w> and Xavier et al. (2025) 
     <doi:10.1093/genetics/iyae179>, providing heritability estimates, genetic 
-    correlations, breeding values, and regression coefficient estimates for 
-    prediction. This package provides an alternative to the 'bWGR' package by 
+    correlations, breeding values, and regression coefficient estimates for
+    prediction. It also implements MegaSEM (Xavier et al., 2025), which models
+    many response variables through latent spaces of univariate genomic
+    estimated breeding values. This package provides an alternative to the 'bWGR' package by 
     Xavier et al. (2019) <doi:10.1093/bioinformatics/btz794> by using 'LAPACK'
     for its algebraic operations.
 License: GPL-3
 Depends: R (>= 2.10)
+Imports: stats
 NeedsCompilation: yes
 Repository: CRAN
 Packaged: 2026-12-05

@@ -6,7 +6,21 @@
 \docType{package}
 \title{\packageTitle{pegs}}
 \description{\packageDescription{pegs}}
+\details{
+The package provides two model-fitting functions:
+\describe{
+  \item{\code{\link{pegs}}}{Multivariate ridge regression with an unstructured,
+    factor-analytic (XFA), or diagonal genetic covariance matrix, solved with the
+    PEGS algorithm.}
+  \item{\code{\link{megasem}}}{MegaSEM, which fits univariate PEGS models on latent
+    spaces of univariate GEBVs. It scales to many response variables because no
+    genetic covariance matrix is estimated.}
+}
+The vignette describes the method and gives worked examples:
+\code{vignette("pegs", package = "pegs")}.
+}
 \author{Alencar Xavier}
+\seealso{\code{\link{pegs}}, \code{\link{megasem}}}
 \examples{
 
 # Load simulated data

@@ -59,6 +59,8 @@ This function implements the Pseudo-Expectation Gauss-Seidel (PEGS) algorithm fo
 multi-trait genomic prediction models. It supports fitting one or more random effects and
 can apply factor-analytic approximations to the genetic covariance structure.
 }
+\seealso{\code{\link{megasem}} for a faster alternative when the number of response
+variables is large.}
 \examples{
 # Load simulated data with one random effect
 data(test)

@@ -1,2 +1,3 @@
 useDynLib(pegs, .registration = TRUE)
-export(pegs)
+export(pegs, megasem)
+importFrom(stats, sd, cor)
