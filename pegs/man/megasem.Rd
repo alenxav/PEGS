@@ -17,7 +17,7 @@ the univariate GEBVs) used to model the response variables.
   \item \code{NumPCs = -1} (Default): uses \code{ceiling(sqrt(k))} latent spaces.
   \item \code{NumPCs = 0}: uses all k latent spaces (full-rank MegaSEM).
   \item \code{NumPCs > 0}: uses the specified number of latent spaces, with a
-  minimum of 2.
+  minimum of 2 and a maximum of k.
 }
 Latent spaces whose singular value is not above \code{covMinEv} are dropped, so the
 number actually used can be smaller.}
@@ -31,7 +31,8 @@ passed to each univariate \code{\link{pegs}} fit.}
 \item{covMinEv}{The minimum singular value for a latent space to be kept. Latent
 spaces with singular values at or below this threshold carry little or no
 information (e.g. when response variables are collinear) and are removed before the
-second stage, which avoids fitting near-degenerate predictors.}
+second stage, which avoids fitting near-degenerate predictors. An error is raised if
+no latent space is above the threshold.}
 }
 \description{
 This function implements the MegaSEM model for multi-trait and multi-environment
@@ -52,10 +53,13 @@ two stages, each consisting of k univariate \code{\link{pegs}} models:
   fitted with a univariate model on \code{X}, giving the matrix of univariate GEBVs
   \eqn{G_0 = X B_0}{G0 = X B0}. GEBVs are available for all individuals, so
   \eqn{G_0}{G0} has no missing values even when \code{Y} does.
-  \item \eqn{G_0}{G0} is decomposed by singular value decomposition,
-  \eqn{G_0 = U_0 D_0 V_0'}{G0 = U0 D0 V0'}. The leading principal components
-  \eqn{F_0 = U_0 D_0}{F0 = U0 D0} with singular values above \code{covMinEv} are the
-  latent spaces.
+  \item The principal components of \eqn{G_0}{G0} are obtained. With the singular
+  value decomposition \eqn{G_0 = U_0 D_0 V_0'}{G0 = U0 D0 V0'}, the k x k matrix
+  \eqn{G_0'G_0 = V_0 D_0^2 V_0'}{G0'G0 = V0 D0^2 V0'} is decomposed by
+  \code{eigen()}, which gives \eqn{V_0}{V0} and \eqn{D_0}{D0} at a fraction of the
+  cost of \code{svd()} when n is much larger than k. The leading principal
+  components \eqn{F_0 = U_0 D_0 = G_0 V_0}{F0 = U0 D0 = G0 V0} with singular values
+  above \code{covMinEv} are the latent spaces.
   \item Each response variable, on its original scale, is refitted with a univariate
   model on the latent spaces,
   \eqn{y_k = 1\mu_k + F_0\alpha_k + e_k}{y_k = 1 mu_k + F0 alpha_k + e_k}
@@ -79,7 +83,9 @@ A list containing the following components:
   \item{h2}{Vector of heritability estimates for each response variable, from the
     second stage, i.e. the proportion of phenotypic variance explained by the latent
     spaces.}
-  \item{mu}{Vector of intercepts of the second-stage models.}
+  \item{mu}{Vector of intercepts on the scale of the markers, so that
+    \code{X \%*\% b + mu} (summed over random effects) reproduces \code{hat}.
+    Predictions for new individuals are \code{Xnew \%*\% b} plus \code{mu}.}
   \item{hat}{Matrix of predicted values (n x k).}
   \item{b}{A matrix of marker effects (p x k) if a single \code{X} matrix is
     provided, or a named list of such matrices if a list is provided for \code{X}.}
