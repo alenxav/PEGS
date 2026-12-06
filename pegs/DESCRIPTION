@@ -20,5 +20,3 @@ License: GPL-3
 Depends: R (>= 2.15)
 Imports: stats
 NeedsCompilation: yes
-Repository: CRAN
-Author: Alencar Xavier [aut, cre], David Habier [aut]
